@@ -739,7 +739,12 @@ class CrudBuilder {
     this.checkDeleted();
     const total = +(await db.from({ w: this.state.res }).count("*"))[0].count;
     this.sort(_sort, db);
-    const sortFields = (_sort || this.defaultSort || "").split(",").filter(Boolean);
+    const sortFields = (_sort || this.defaultSort || "").split(",").filter((field) => field && !/^random\(\)$/i.test(field) && this.state.rows[field.replace(/^-/, "")]);
+    if (sortFields.length > 1 && this.state.rows.id && !sortFields.some((field) => field.replace(/^-/, "") === "id")) {
+      const tieBreaker = sortFields.at(-1).startsWith("-") ? "-id" : "id";
+      sortFields.push(tieBreaker);
+      this.state.res.orderBy("id", tieBreaker.startsWith("-") ? "desc" : "asc", "last");
+    }
     const firstSortField = sortFields[0];
     const cursorColumnName = firstSortField?.replace(/^-/, "");
     const limit = getQueryLimit({
@@ -747,8 +752,44 @@ class CrudBuilder {
       _unlimited
     });
     if (_after && limit && firstSortField && cursorColumnName && this.state.rows[cursorColumnName]) {
-      const direction = firstSortField.startsWith("-") ? "<" : ">";
-      this.state.res.where(cursorColumnName, direction, _after);
+      let cursorValues;
+      if (sortFields.length > 1 && String(_after).startsWith("[")) {
+        try {
+          const parsed = JSON.parse(String(_after));
+          if (!Array.isArray(parsed) || parsed.length !== sortFields.length)
+            throw new Error;
+          cursorValues = parsed;
+        } catch {
+          throw new Error("ERROR_QUERY_VALUE");
+        }
+      }
+      if (cursorValues) {
+        this.state.res.andWhere(function() {
+          sortFields.forEach((field, index) => {
+            const value = cursorValues[index];
+            if (value === null)
+              return;
+            this.orWhere(function() {
+              for (let previous = 0;previous < index; previous++) {
+                const column2 = sortFields[previous].replace(/^-/, "");
+                const previousValue = cursorValues[previous];
+                if (previousValue === null)
+                  this.whereNull(column2);
+                else
+                  this.where(column2, previousValue);
+              }
+              const column = field.replace(/^-/, "");
+              const operator = field.startsWith("-") ? "<" : ">";
+              this.where(function() {
+                this.where(column, operator, value).orWhereNull(column);
+              });
+            });
+          });
+        });
+      } else {
+        const direction = firstSortField.startsWith("-") ? "<" : ">";
+        this.state.res.where(cursorColumnName, direction, _after);
+      }
       this.state.res.limit(limit);
     } else {
       this.pagination({
@@ -761,7 +802,10 @@ class CrudBuilder {
     const result = await this.state.res;
     const nextAfterData = cursorColumnName ? result?.at(-1)?.[cursorColumnName] : undefined;
     const addAfterMs = firstSortField?.startsWith("-") ? "000" : "999";
-    const nextAfter = nextAfterData instanceof Date ? new Date(nextAfterData).toISOString().replace("Z", `${addAfterMs}Z`) : nextAfterData;
+    const nextAfter = sortFields.length > 1 && result?.length ? JSON.stringify(sortFields.map((field) => {
+      const value = result.at(-1)?.[field.replace(/^-/, "")];
+      return value instanceof Date ? value.toISOString() : value;
+    })) : nextAfterData instanceof Date ? new Date(nextAfterData).toISOString().replace("Z", `${addAfterMs}Z`) : nextAfterData;
     let meta = { total };
     if (_after) {
       meta = {

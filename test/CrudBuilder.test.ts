@@ -255,9 +255,10 @@ describe('Security: _sort validation', () => {
     await crud.get(c);
 
     const orderCalls = db.queryBuilder.getAllCalls('orderBy');
-    expect(orderCalls.length).toBe(2);
+    expect(orderCalls.length).toBe(3);
     expect(orderCalls[0].args[0]).toBe('name');
     expect(orderCalls[1].args[0]).toBe('email');
+    expect(orderCalls[2].args[0]).toBe('id');
   });
 });
 
@@ -504,7 +505,7 @@ describe('Write input normalization', () => {
 // -- 6. Cursor pagination with multi-sort ------------------
 
 describe('Bug fix: cursor pagination with multi-sort', () => {
-  it('uses only first sort field for cursor', async () => {
+  it('accepts a legacy scalar cursor using the first sort field', async () => {
     const { c, db } = buildContext({
       queries: {
         _sort: ['-timeCreated,name'],
@@ -526,6 +527,41 @@ describe('Bug fix: cursor pagination with multi-sort', () => {
     expect(cursorWhere).toBeDefined();
     expect(cursorWhere!.args[1]).toBe('<');
     expect(cursorWhere!.args[2]).toBe('2024-01-15T12:00:00Z');
+  });
+
+  it('creates a cursor from every sort value and adds a stable id tie breaker', async () => {
+    const { c, db, getSet } = buildContext({
+      queries: { _sort: ['-timeCreated,name'], _limit: ['1'] },
+      queryResult: [{ id: 7, timeCreated: '2024-01-15T12:00:00Z', name: 'Alice' }],
+      countResult: 2,
+    });
+
+    await new CrudBuilder(defaultOptions).get(c);
+
+    const orderCalls = db.queryBuilder.getAllCalls('orderBy');
+    expect(orderCalls.map((call) => call.args[0])).toEqual(['timeCreated', 'name', 'id']);
+    const meta = getSet('meta') as { nextAfter: string };
+    expect(JSON.parse(decodeURIComponent(meta.nextAfter))).toEqual([
+      '2024-01-15T12:00:00Z', 'Alice', 7,
+    ]);
+  });
+
+  it('filters later pages using all cursor values', async () => {
+    const { c, db } = buildContext({
+      queries: {
+        _sort: ['-timeCreated,name'],
+        _after: [JSON.stringify(['2024-01-15T12:00:00Z', 'Alice', 7])],
+        _limit: ['1'],
+      },
+      queryResult: [],
+      countResult: 2,
+    });
+
+    await new CrudBuilder(defaultOptions).get(c);
+    const outer = db.queryBuilder.getCallArgs('andWhere')?.[0] as (this: MockQueryBuilder) => void;
+    const cursor = new MockQueryBuilder();
+    outer.call(cursor);
+    expect(cursor.getAllCalls('orWhere').length).toBe(3);
   });
 });
 

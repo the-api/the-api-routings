@@ -447,6 +447,9 @@ GET /posts?_sort=-timeCreated&_limit=20&_after=2024-01-15T12%3A00%3A00.000000Z
 → next page
 ```
 
+For multiple sort fields, pass `meta.nextAfter` unchanged as `_after`. It contains
+the values of every sort field and an `id` tie breaker, encoded for use in a URL.
+
 ### GET /posts/1
 
 ```json

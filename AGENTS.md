@@ -399,7 +399,7 @@ GET list and item endpoints support a compact query language. User-provided sort
 | `_limit` | Page size. | `?_limit=20` |
 | `_page` | 1-based page number. Invalid or negative values become `1`. | `?_page=2` |
 | `_skip` | Additional offset. Invalid or negative values become `0`. | `?_skip=40` |
-| `_after` | Cursor pagination using the first sort field. | `?_sort=-timeCreated&_after=2026-01-01` |
+| `_after` | Cursor pagination. For multiple sort fields, pass the previous response's `meta.nextAfter`. | `?_sort=-timeCreated&_after=2026-01-01` |
 | `_unlimited` | Disable limit only when `CAN_GET_UNLIMITED=true`. | `?_unlimited=true` |
 | `_lang` | Translation language. | `?_lang=de` |
 | `_search` | Trigram search over `searchFields`. | `?_search=api` |
@@ -440,14 +440,14 @@ Offset pagination response metadata:
 }
 ```
 
-Cursor pagination uses only the first `_sort` field:
+Cursor pagination with multiple `_sort` fields uses all values and an `id` tie breaker. Pass `meta.nextAfter` unchanged as `_after`:
 
 ```bash
 curl 'http://localhost:7788/posts?_sort=-timeCreated,title&_limit=20'
-curl 'http://localhost:7788/posts?_sort=-timeCreated,title&_limit=20&_after=2026-06-17T10:00:00.000000Z'
+curl 'http://localhost:7788/posts?_sort=-timeCreated,title&_limit=20&_after=<meta.nextAfter>'
 ```
 
-For descending sort, the cursor comparison is `<`; for ascending sort, it is `>`.
+For a single sort field, the cursor remains a scalar value. For descending sort, the cursor comparison is `<`; for ascending sort, it is `>`.
 
 ## 12. Joins
 
