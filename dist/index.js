@@ -19,8 +19,9 @@ var getQueryLimit = ({
     return;
   const defaultLimit = getPositiveIntFromEnv("LIMIT_DEFAULT");
   const maxLimit = getPositiveIntFromEnv("LIMIT_MAX");
-  let limit = _limit != null && _limit !== "" ? +_limit : defaultLimit;
-  if (!limit || Number.isNaN(limit))
+  const requested = Number(_limit);
+  const limit = Number.isInteger(requested) && requested > 0 ? requested : defaultLimit ?? maxLimit;
+  if (!limit)
     return;
   if (maxLimit && limit > maxLimit)
     return maxLimit;
@@ -333,11 +334,11 @@ class CrudBuilder {
         const coalesceWhere = this.state.coalesceWhere[key2];
         const replacements = this.state.coalesceWhereReplacements;
         if (Array.isArray(value)) {
-          for (const _value of value) {
-            this.state.res.orWhere(function() {
-              this.whereRaw(`${isNot} ${coalesceWhere} = :_value`, { ...replacements, _value });
-            });
-          }
+          this.state.res.andWhere(function() {
+            for (const _value of value) {
+              this.orWhereRaw(`${isNot} ${coalesceWhere} = :_value`, { ...replacements, _value });
+            }
+          });
         } else {
           this.state.res.whereRaw(`${isNot} ${coalesceWhere} = :_value`, { ...replacements, _value: value });
         }
@@ -431,6 +432,18 @@ class CrudBuilder {
       join = join.filter(({ table, alias }) => selectedFields.includes(table) || (alias ? selectedFields.includes(alias) : false));
       f = selectedFields.filter((name) => !join.find(({ table, alias }) => name === table || name === alias));
     }
+    const { roles, user } = this.state;
+    join = join.filter((item) => {
+      if (!item.permission)
+        return true;
+      const permissions = roles?.getPermissions(user?.roles);
+      if (roles && permissions && roles.checkWildcardPermissions({ key: item.permission, permissions })) {
+        return true;
+      }
+      if (f || this.joinOnDemand.includes(item))
+        throw new Error("ACCESS_DENIED");
+      return false;
+    });
     let joinCoalesce = (f || Object.keys(this.state.rows)).map((l) => `${this.table}.${l}`);
     if (this.includeDeleted && this.deletedReplacements && this.state.rows.isDeleted) {
       joinCoalesce = joinCoalesce.map((item) => {
@@ -449,7 +462,7 @@ class CrudBuilder {
         this.state.langJoin[field] = `COALESCE( (
           select text from dict where lang=:lang and "textKey" = any(
             select "textKey" from dict where lang='en' and text = "${this.table}"."${field}"
-          ) limit 1), name )`;
+          ) limit 1), "${this.table}"."${field}" )`;
         joinCoalesce.push(db.raw(this.state.langJoin[field] + `AS "${field}"`, { lang: this.state.lang }));
       }
     }
@@ -555,8 +568,11 @@ class CrudBuilder {
     const resultUserId = result[this.userIdFieldName];
     const isOwner = currentUserId != null && resultUserId != null && String(resultUserId) === String(currentUserId);
     const fields = hiddenFields[isOwner ? "owner" : "regular"];
-    for (const key of fields)
+    for (const key of fields) {
       delete result[key];
+      if (this.aliases[key])
+        delete result[this.aliases[key]];
+    }
   }
   deleteNonVisibleFieldsFromResult(result) {
     if (!result || !this.visibleFields)
@@ -771,12 +787,12 @@ class CrudBuilder {
               return;
             this.orWhere(function() {
               for (let previous = 0;previous < index; previous++) {
-                const column2 = sortFields[previous].replace(/^-/, "");
+                const column = sortFields[previous].replace(/^-/, "");
                 const previousValue = cursorValues[previous];
                 if (previousValue === null)
-                  this.whereNull(column2);
+                  this.whereNull(column);
                 else
-                  this.where(column2, previousValue);
+                  this.where(column, previousValue);
               }
               const column = field.replace(/^-/, "");
               const operator = field.startsWith("-") ? "<" : ">";
@@ -800,12 +816,21 @@ class CrudBuilder {
       });
     }
     const result = await this.state.res;
-    const nextAfterData = cursorColumnName ? result?.at(-1)?.[cursorColumnName] : undefined;
-    const addAfterMs = firstSortField?.startsWith("-") ? "000" : "999";
-    const nextAfter = sortFields.length > 1 && result?.length ? JSON.stringify(sortFields.map((field) => {
-      const value = result.at(-1)?.[field.replace(/^-/, "")];
-      return value instanceof Date ? value.toISOString() : value;
-    })) : nextAfterData instanceof Date ? new Date(nextAfterData).toISOString().replace("Z", `${addAfterMs}Z`) : nextAfterData;
+    const hiddenFields = this.getHiddenFields();
+    for (const row of result) {
+      this.deleteHiddenFieldsFromResult(row, hiddenFields);
+      this.deleteNonVisibleFieldsFromResult(row);
+    }
+    const cursorRow = result.at(-1);
+    const cursorValue = cursorColumnName ? cursorRow?.[cursorColumnName] : undefined;
+    let nextAfter = cursorValue;
+    if (sortFields.length > 1) {
+      const keys = sortFields.map((field) => field.replace(/^-/, ""));
+      nextAfter = cursorRow && keys.every((key) => Object.hasOwn(cursorRow, key)) ? JSON.stringify(keys.map((key) => cursorRow[key])) : undefined;
+    } else if (cursorValue instanceof Date) {
+      const addAfterMs = firstSortField?.startsWith("-") ? "000" : "999";
+      nextAfter = cursorValue.toISOString().replace("Z", `${addAfterMs}Z`);
+    }
     let meta = { total };
     if (_after) {
       meta = {
@@ -831,11 +856,6 @@ class CrudBuilder {
         isFirstPage: page <= 1,
         isLastPage: page >= pages
       };
-    }
-    const hiddenFields = this.getHiddenFields();
-    for (const row of result) {
-      this.deleteHiddenFieldsFromResult(row, hiddenFields);
-      this.deleteNonVisibleFieldsFromResult(row);
     }
     return { result, meta };
   }
@@ -877,6 +897,8 @@ class CrudBuilder {
     const data = this.updateIncomingData(c, body);
     const validatedData = Array.isArray(data) ? data.map((item) => this.validateIntegerFields(item)) : this.validateIntegerFields(data);
     const result = await this.getDbWithSchema(this.getDbWriteFromContext(c)).insert(validatedData).returning("*");
+    this.deleteHiddenFieldsFromResult(result[0], this.getHiddenFields());
+    this.deleteNonVisibleFieldsFromResult(result[0]);
     c.set("result", result[0]);
     c.set("relationsData", this.relations);
   }
@@ -907,7 +929,10 @@ class CrudBuilder {
     if (Object.keys(data).length) {
       if (rows.timeUpdated)
         data.timeUpdated = db.fn.now();
-      await this.getDbWithSchema(this.getDbWriteFromContext(c)).update(data).where(whereClause);
+      const writer = this.getDbWriteFromContext(c);
+      this.state.res = this.getDbWithSchema(writer).where(whereClause);
+      this.applyDefaultWhere(c, writer);
+      await this.state.res.update(data);
     }
     await this.getById(c);
   }
@@ -920,8 +945,10 @@ class CrudBuilder {
     const rows = this.state.rows;
     if (rows.isDeleted)
       whereClause.isDeleted = false;
-    const t = this.getDbWithSchema(this.getDbWriteFromContext(c)).where(whereClause);
-    const result = rows.isDeleted ? await t.update({ isDeleted: true }) : await t.delete();
+    const writer = this.getDbWriteFromContext(c);
+    this.state.res = this.getDbWithSchema(writer).where(whereClause);
+    this.applyDefaultWhere(c, writer);
+    const result = rows.isDeleted ? await this.state.res.update({ isDeleted: true }) : await this.state.res.delete();
     c.set("result", { ok: true });
     c.set("meta", { countDeleted: result });
   }
@@ -1320,7 +1347,7 @@ var resolveTableColumns = (c, params) => {
       return asRecord[key];
     }
     const values = Object.values(asRecord);
-    if (values.length && values.every((item) => isPlainObject(item) && ("data_type" in item))) {
+    if (values.length && values.every((item) => isPlainObject(item) && "data_type" in item)) {
       return asRecord;
     }
   }
@@ -1790,8 +1817,9 @@ class Routings {
       const cb = createCrudBuilder(c);
       await cb.delete(c);
     });
+    const mountedPath = `${this.pathPrefix}${p}`.replace(/^\/+/, "/");
     this.crudPermissionsMeta.push({
-      path: `${this.pathPrefix}${p}`,
+      path: mountedPath,
       permissionPrefix,
       methodsConfigured,
       tableName: table
@@ -1806,9 +1834,9 @@ class Routings {
       const protectedMethods = methods[0] === "*" ? ["GET", "POST", "PATCH", "DELETE"] : methods;
       for (const method of protectedMethods) {
         if (method === "POST" || method === "GET")
-          register(p, method);
+          register(mountedPath, method);
         if (method !== "POST")
-          register(`${p}/:id`, method);
+          register(`${mountedPath}/:id`, method);
       }
     }
   }
@@ -1822,6 +1850,6 @@ class Routings {
   }
 }
 export {
-  Routings,
-  CrudBuilder
+  CrudBuilder,
+  Routings
 };

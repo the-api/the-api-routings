@@ -123,8 +123,9 @@ export class Routings {
       await cb.delete(c as AppContext);
     });
 
+    const mountedPath = `${this.pathPrefix}${p}`.replace(/^\/+/, '/');
     this.crudPermissionsMeta.push({
-      path: `${this.pathPrefix}${p}`,
+      path: mountedPath,
       permissionPrefix,
       methodsConfigured,
       tableName: table,
@@ -142,8 +143,8 @@ export class Routings {
         : (methods as MethodsType[]);
 
       for (const method of protectedMethods) {
-        if (method === 'POST' || method === 'GET') register(p, method);
-        if (method !== 'POST') register(`${p}/:id`, method);
+        if (method === 'POST' || method === 'GET') register(mountedPath, method);
+        if (method !== 'POST') register(`${mountedPath}/:id`, method);
       }
     }
   }

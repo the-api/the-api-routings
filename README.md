@@ -240,7 +240,7 @@ router.crud({
 
   // relations
   relations: {
-    comments: { table: 'comments' },
+    userId: { table: 'users', fields: ['id', 'name'] },
   },
 
   // caching
@@ -285,11 +285,11 @@ const router = new Routings({
 
 ```typescript
 join: [{
-  table: 'users',
-  alias: 'author',
-  fields: ['id', 'name', 'avatar'],            // json_build_object
-  where: `"users"."id" = "posts"."userId"`,
-  orderBy: '"users"."name" ASC',
+  table: 'images',
+  alias: 'cover',
+  fields: ['id', 'path'],
+  where: '"images"."postId" = "posts"."id"',
+  orderBy: '"images"."isMain" DESC, "images"."id" ASC',
   limit: 1,
   byIndex: 0,                                   // extract first element
   defaultValue: null,

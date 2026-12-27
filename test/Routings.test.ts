@@ -276,3 +276,11 @@ describe('Routings', () => {
     });
   });
 });
+
+it('registers explicit permissions at the mounted CRUD path', () => {
+  const router = new Routings().prefix('/v1');
+  router.crud({ table: 'posts', permissions: { methods: ['*'] } });
+  expect(router.routesPermissions['GET /v1/posts']).toEqual(['posts.get']);
+  expect(router.routesPermissions['PATCH /v1/posts/:id']).toEqual(['posts.patch']);
+  expect(router.routesPermissions['GET /posts']).toBeUndefined();
+});

@@ -1,5 +1,16 @@
 # the-api-routings Project Guide
 
+Store CRUD options in `src/modules/<resource>/definition.js` or a typed
+definition file and import them once. Keep `userId` in the result. Prefer
+`relations: { userId: { table: 'listingUsers', fields: ['id', 'avatar'] } }`
+when this public view exists. The core loads this map after the handler.
+Use joins for ordered children, aggregates or explicitly embedded data.
+Register app migrations on Routings. TheAPI applies pending migrations on
+startup. Explicit permissions use the mounted path, including router prefixes.
+Default row filters apply to reads, PATCH and DELETE.
+
+See the [application guide](https://github.com/the-api/the-api/blob/main/AI.md) and the sibling `the-api/AI.md` in a local checkout.
+
 ## 1. Prerequisites And Example Database
 
 Before using this package in an application, the user should have:
@@ -553,14 +564,14 @@ router.crud({
 
 Behavior:
 
-- When `fields` is configured, all other keys are stripped from GET list and item results after the query.
+- When `fields` is configured, all other keys are stripped from list, item and create results after the query.
 - Adding a key to `fields` does not bypass the existing hidden-field and permission rules.
 - Request `_fields` can narrow the response but cannot expose keys outside `fields`.
 - Hidden fields are stripped from results after the query, not at SQL selection time.
 - Hidden fields become read-only when `fieldRules.hidden` is provided.
 - Default read-only fields are `id`, `timeCreated`, `timeUpdated`, `timeDeleted`, and `isDeleted`.
 - POST and PATCH data are filtered to known table columns and non-read-only fields.
-- If the table has `userId` or the configured `userIdFieldName`, writes inject the authenticated `c.var.user.userId`.
+- If the table has `userId` or the configured `userIdFieldName`, POST injects the authenticated `c.var.user.userId`.
 - Empty strings for nullable numeric or date columns are normalized to `null`.
 - Integer columns reject non-numeric values with `INTEGER_REQUIRED`.
 
@@ -625,15 +636,9 @@ Field visibility by permission:
 ```typescript
 router.crud({
   table: 'users',
-  hiddenFields: ['email'],
-  permissions: {
-    owner: ['users.view_email'],
-    fields: {
-      viewable: {
-        'users.view_email': ['email'],
-      },
-    },
-  },
+  userIdFieldName: 'id',
+  fieldRules: { hidden: ['email'], visibleFor: { 'users.view_email': ['email'] } },
+  permissions: { owner: ['users.view_email'] },
 });
 ```
 
@@ -861,7 +866,9 @@ Implemented protections:
 - URL params are not merged into insert data.
 - Integer fields reject invalid numeric values.
 - Pagination values are clamped to non-negative offsets.
-- Configured `fields` acts as a response allowlist for GET list and item endpoints.
+- Configured `fields` acts as a response allowlist for lists, items and creates.
+- Repeated join values are grouped under the main row filters.
+- A join with `permission` requires a matching role permission. Without it a default join is omitted and an explicit selection is denied.
 
 Known gaps and important limitations:
 
@@ -874,8 +881,6 @@ Known gaps and important limitations:
 - SQLite fallback for `returning('*')` is not implemented.
 - `fields` allowlisting and hidden-field filtering are applied after query execution, not at SQL selection time.
 - Join alias deduplication from `_fields` is limited.
-- Coalesce-where arrays currently use separate `orWhere` calls instead of grouped OR conditions.
-- `CrudBuilderJoinType.permission` exists in the type but is not actively enforced in `CrudBuilder`.
 - `fieldRules.editableFor` is normalized into permissions metadata but write-time permission enforcement is not yet implemented in `CrudBuilder`.
 
 ## 23. Development Commands

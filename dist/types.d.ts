@@ -233,7 +233,7 @@ export type metaType = {
 export type getResultType<T = Record<string, unknown>> = {
     result: T[];
     meta: metaType;
-    relations?: Record<string, unknown[]>;
+    relations?: Record<string, Record<string, unknown>>;
     error?: boolean;
 };
 export type RequestState = {

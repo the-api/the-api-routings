@@ -40,8 +40,9 @@ const getQueryLimit = ({
   const defaultLimit = getPositiveIntFromEnv('LIMIT_DEFAULT');
   const maxLimit = getPositiveIntFromEnv('LIMIT_MAX');
 
-  let limit: number | undefined = _limit != null && _limit !== '' ? +_limit : defaultLimit;
-  if (!limit || Number.isNaN(limit)) return;
+  const requested = Number(_limit);
+  const limit = Number.isInteger(requested) && requested > 0 ? requested : defaultLimit ?? maxLimit;
+  if (!limit) return;
 
   if (maxLimit && limit > maxLimit) return maxLimit;
   return limit;
@@ -431,11 +432,11 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
         const coalesceWhere = this.state.coalesceWhere[key2];
         const replacements = this.state.coalesceWhereReplacements;
         if (Array.isArray(value)) {
-          for (const _value of value) {
-            this.state.res.orWhere(function (this: Knex.QueryBuilder) {
-              this.whereRaw(`${isNot} ${coalesceWhere} = :_value`, { ...replacements, _value });
-            });
-          }
+          this.state.res.andWhere(function (this: Knex.QueryBuilder) {
+            for (const _value of value) {
+              this.orWhereRaw(`${isNot} ${coalesceWhere} = :_value`, { ...replacements, _value });
+            }
+          });
         } else {
           this.state.res.whereRaw(
             `${isNot} ${coalesceWhere} = :_value`,
@@ -551,6 +552,18 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
       f = selectedFields.filter((name) => !join.find(({ table, alias }) => name === table || name === alias));
     }
 
+    // Never build restricted subqueries, including their filter expressions.
+    const { roles, user } = this.state;
+    join = join.filter(item => {
+      if (!item.permission) return true;
+      const permissions = roles?.getPermissions(user?.roles);
+      if (roles && permissions && roles.checkWildcardPermissions({ key: item.permission, permissions })) {
+        return true;
+      }
+      if (f || this.joinOnDemand.includes(item)) throw new Error('ACCESS_DENIED');
+      return false;
+    });
+
     let joinCoalesce = (f || Object.keys(this.state.rows)).map((l) => `${this.table}.${l}`);
 
     if (this.includeDeleted && this.deletedReplacements && this.state.rows.isDeleted) {
@@ -574,7 +587,7 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
         this.state.langJoin[field] = `COALESCE( (
           select text from dict where lang=:lang and "textKey" = any(
             select "textKey" from dict where lang='en' and text = "${this.table}"."${field}"
-          ) limit 1), name )`;
+          ) limit 1), "${this.table}"."${field}" )`;
         joinCoalesce.push(
           db.raw(this.state.langJoin[field] + `AS "${field}"`, { lang: this.state.lang }) as unknown as string,
         );
@@ -725,7 +738,10 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
       && resultUserId != null
       && String(resultUserId) === String(currentUserId);
     const fields = hiddenFields[isOwner ? 'owner' : 'regular'];
-    for (const key of fields) delete result[key];
+    for (const key of fields) {
+      delete result[key];
+      if (this.aliases[key]) delete result[this.aliases[key]];
+    }
   }
 
   private deleteNonVisibleFieldsFromResult(
@@ -1031,16 +1047,25 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
 
     const result = await this.state.res;
 
-    const nextAfterData = cursorColumnName ? result?.at(-1)?.[cursorColumnName] : undefined;
-    const addAfterMs = firstSortField?.startsWith('-') ? '000' : '999';
-    const nextAfter = sortFields.length > 1 && result?.length
-      ? JSON.stringify(sortFields.map((field) => {
-          const value = result.at(-1)?.[field.replace(/^-/, '')];
-          return value instanceof Date ? value.toISOString() : value;
-        }))
-      : nextAfterData instanceof Date
-      ? new Date(nextAfterData).toISOString().replace('Z', `${addAfterMs}Z`)
-      : nextAfterData;
+    const hiddenFields = this.getHiddenFields();
+    for (const row of result as Record<string, unknown>[]) {
+      this.deleteHiddenFieldsFromResult(row, hiddenFields);
+      this.deleteNonVisibleFieldsFromResult(row);
+    }
+
+    // Build cursors only from fields that survived the response projection.
+    const cursorRow = result.at(-1);
+    const cursorValue = cursorColumnName ? cursorRow?.[cursorColumnName] : undefined;
+    let nextAfter: unknown = cursorValue;
+    if (sortFields.length > 1) {
+      const keys = sortFields.map(field => field.replace(/^-/, ''));
+      nextAfter = cursorRow && keys.every(key => Object.hasOwn(cursorRow, key))
+        ? JSON.stringify(keys.map(key => cursorRow[key]))
+        : undefined;
+    } else if (cursorValue instanceof Date) {
+      const addAfterMs = firstSortField?.startsWith('-') ? '000' : '999';
+      nextAfter = cursorValue.toISOString().replace('Z', `${addAfterMs}Z`);
+    }
 
     let meta: metaType = { total };
     if (_after) {
@@ -1067,12 +1092,6 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
         isFirstPage: page <= 1,
         isLastPage: page >= pages,
       };
-    }
-
-    const hiddenFields = this.getHiddenFields();
-    for (const row of result as Record<string, unknown>[]) {
-      this.deleteHiddenFieldsFromResult(row, hiddenFields);
-      this.deleteNonVisibleFieldsFromResult(row);
     }
 
     return { result: result as T[], meta };
@@ -1135,6 +1154,8 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
       .insert(validatedData)
       .returning('*');
 
+    this.deleteHiddenFieldsFromResult(result[0], this.getHiddenFields());
+    this.deleteNonVisibleFieldsFromResult(result[0]);
     c.set('result', result[0]);
     c.set('relationsData', this.relations);
   }
@@ -1180,7 +1201,10 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
 
     if (Object.keys(data).length) {
       if (rows.timeUpdated) data.timeUpdated = db.fn.now();
-      await this.getDbWithSchema(this.getDbWriteFromContext(c)).update(data).where(whereClause);
+      const writer = this.getDbWriteFromContext(c);
+      this.state.res = this.getDbWithSchema(writer).where(whereClause);
+      this.applyDefaultWhere(c, writer);
+      await this.state.res.update(data);
     }
 
     await this.getById(c);
@@ -1200,8 +1224,10 @@ export default class CrudBuilder<T extends Record<string, unknown> = Record<stri
     const rows = this.state.rows;
     if (rows.isDeleted) whereClause.isDeleted = false;
 
-    const t = this.getDbWithSchema(this.getDbWriteFromContext(c)).where(whereClause);
-    const result = rows.isDeleted ? await t.update({ isDeleted: true }) : await t.delete();
+    const writer = this.getDbWriteFromContext(c);
+    this.state.res = this.getDbWithSchema(writer).where(whereClause);
+    this.applyDefaultWhere(c, writer);
+    const result = rows.isDeleted ? await this.state.res.update({ isDeleted: true }) : await this.state.res.delete();
 
     c.set('result', { ok: true });
     c.set('meta', { countDeleted: result });
